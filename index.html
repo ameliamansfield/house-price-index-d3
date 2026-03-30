@@ -1,0 +1,273 @@
+<!DOCTYPE html>
+<meta charset="utf-8">
+
+<!-- Load d3.js -->
+<script src="https://d3js.org/d3.v4.js"></script>
+<script src="https://d3js.org/d3-scale-chromatic.v1.min.js"></script>
+
+<style>
+  body { display: flex; align-items: flex-start; gap: 16px; }
+  #my_dataviz { flex-shrink: 0; }
+  #controls {
+    padding-top: 10px;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+  #controls label { font-size: 12px; font-weight: bold; margin-bottom: 2px; }
+  #jur-select {
+    font-size: 12px;
+    padding: 4px;
+    border: 1px solid #ccc;
+    border-radius: 4px;
+    width: 160px;
+  }
+</style>
+
+<div id="my_dataviz"></div>
+<div id="controls">
+  <label>Jurisdiction</label>
+  <select id="jur-select">
+    <option value="">— Select —</option>
+  </select>
+</div>
+
+<script>
+
+var margin = {top: 10, right: 20, bottom: 30, left: 30},
+    width  = 460 - margin.left - margin.right,
+    height = 400 - margin.top  - margin.bottom;
+
+// Define chart margins and compute inner width/height
+var svg = d3.select("#my_dataviz")
+  .append("svg")
+    .attr("width",  width  + margin.left + margin.right)
+    .attr("height", height + margin.top  + margin.bottom)
+  .append("g")
+    .attr("transform", "translate(" + margin.left + "," + margin.top + ")");
+
+// Queue all three CSVs to load in parallel before rendering
+d3.queue()
+  .defer(d3.csv, "hpi_capital_region_20260324.csv")
+  .defer(d3.csv, "hpi_national_20260324.csv")
+  .defer(d3.csv, "hpi_jurisdictions_20260324.csv")
+  .await(function(error, capitalData, nationalData, jurData) {
+
+    if (error) throw error;
+
+    // Parse capital region dates (must be in local time) and cast numeric fields
+    capitalData.forEach(function(d) {
+      d.date     = d3.timeParse("%Y-%m-%d")(d.date);
+      d.index    = +d.index;
+      d.ci_lower = d.ci_lower ? +d.ci_lower : null;
+      d.ci_upper = d.ci_upper ? +d.ci_upper : null;
+    });
+
+    // Parse national dates and cast index to number
+    nationalData.forEach(function(d) {
+      d.date     = d3.timeParse("%Y-%m-%d")(d.date);
+      d.index = +d.index;
+    });
+
+    // Parse jurisdiction dates and cast numeric fields
+    jurData.forEach(function(d) {
+      d.date     = d3.timeParse("%Y-%m-%d")(d.date);
+      d.index    = +d.index;
+      d.ci_lower = d.ci_lower ? +d.ci_lower : null;
+      d.ci_upper = d.ci_upper ? +d.ci_upper : null;
+    });
+
+    // Group jurisdiction rows by county FIPS code
+    var jurNested = d3.nest()
+      .key(function(d) { return d.county_fips_full; })
+      .entries(jurData);
+
+    // Sort alphabetically by name
+    jurNested.sort(function(a, b) {
+      var na = a.values[0].county_name || a.key;
+      var nb = b.values[0].county_name || b.key;
+      return na.localeCompare(nb);
+    });
+
+    // X axis
+    // Define time scale spanning 2015–2025 mapped to chart width
+    var x = d3.scaleTime()
+      .domain([new Date(2015, 0, 1), new Date(2025, 11, 31)])
+      .range([0, width]);
+    // Draw x-axis with manual biennial tick marks labeled by year
+    svg.append("g")
+      .attr("transform", "translate(0," + height + ")")
+      .call(d3.axisBottom(x)
+        .tickValues([
+            new Date(2015, 0, 1),
+            new Date(2017, 0, 1),
+            new Date(2019, 0, 1),
+            new Date(2021, 0, 1),
+            new Date(2023, 0, 1),
+            new Date(2025, 0, 1)
+        ])
+        .tickFormat(d3.timeFormat("%Y")));
+
+    // Y axis
+    // Define linear y scale from 80 to 5% above the capital region peak
+    var y = d3.scaleLinear()
+      .domain([80, d3.max(capitalData, function(d) { return d.index; }) * 1.05])
+      .range([height, 0]);
+    // Draw y-axis on the left
+    svg.append("g")
+      .call(d3.axisLeft(y));
+
+    // Line generator
+    // Define line generator using x/y scales, skipping null index values
+    var line = d3.line()
+      .x(function(d) { return x(d.date); })
+      .y(function(d) { return y(d.index); })
+      .defined(function(d) { return d.index != null; });
+
+    // make orange for now
+    var jurColor = "#e07b39"; 
+
+    // Pre-append hidden path that will be populated on dropdown selection
+    var jurLinePath = svg.append("path")
+      .attr("fill", "none")
+      .attr("stroke", jurColor)
+      .attr("stroke-width", 2)
+      .attr("opacity", 0);
+
+    // Group element to hold jurisdiction dots, cleared on each selection change
+    var jurDots = svg.append("g").attr("class", "jur-dots");
+
+    // Pre-append hidden end-of-line label for the selected jurisdiction
+    var jurLabel = svg.append("text")
+      .attr("x", 8)
+      .attr("font-size", 12)
+      .attr("fill", jurColor)
+      .attr("opacity", 0);
+
+    // Redraw jurisdiction line, dots, and label for the given FIPS; hide all if empty
+    function showJurisdiction(fips) {
+      if (!fips) {
+        jurLinePath.attr("opacity", 0);
+        jurDots.selectAll("circle").remove();
+        jurLabel.attr("opacity", 0);
+        return;
+      }
+
+      // Find the nested data group matching the selected FIPS
+      var jur = jurNested.find(function(j) { return j.key === fips; });
+      if (!jur) return;
+
+      var vals = jur.values;
+      // Use county_name from CSV if present, otherwise fall back to FIPS
+      var name = vals[0].county_name || fips;
+
+      // line
+      // Bind data and draw the jurisdiction line path
+      jurLinePath
+        .datum(vals)
+        .attr("opacity", 0.85)
+        .attr("d", line);
+
+      // dots
+      // Remove old dots then draw one circle per data point
+      jurDots.selectAll("circle").remove();
+      jurDots.selectAll("circle")
+        .data(vals)
+        .enter()
+        .append("circle")
+          .attr("cx", function(d) { return x(d.date); })
+          .attr("cy", function(d) { return y(d.index); })
+          .attr("r", 3)
+          .attr("fill", jurColor)
+          .attr("stroke", "white")
+          .attr("stroke-width", 1.5)
+          .attr("opacity", 0.85);
+
+      // label at last point
+      // Position and show the name label at the last data point
+      var last = vals[vals.length - 1];
+      jurLabel
+        .attr("transform", "translate(" + x(last.date) + "," + y(last.index) + ")")
+        .attr("opacity", 0.85)
+        .text(name);
+    }
+
+    // populate dropdown
+    // with one option per jurisdiction, sorted alphabetically
+    var select = document.getElementById("jur-select");
+    jurNested.forEach(function(jur) {
+      var opt = document.createElement("option");
+      opt.value = jur.key;
+      opt.text  = jur.values[0].county_name || jur.key;
+      select.appendChild(opt);
+    });
+
+    // Call showJurisdiction whenever the dropdown selection changes to redraw the chart with the selected jurisdiction's data (or hide if empty)
+    select.addEventListener("change", function() {
+      showJurisdiction(this.value);
+    });
+
+    // --- Capital region line + dots (on top) ---
+    // Draw capital region line in dark purple on top of jurisdiction layer
+    svg.append("path")
+      .datum(capitalData)
+      .attr("fill", "none")
+      .attr("stroke", "#4a1486")
+      .attr("stroke-width", 2.5)
+      .attr("d", line);
+
+    svg.selectAll(".dot-capital")
+      .data(capitalData)
+      .enter()
+      .append("circle")
+        .attr("class", "dot-capital")
+        .attr("cx", function(d) { return x(d.date); })
+        .attr("cy", function(d) { return y(d.index); })
+        .attr("r", 3.5)
+        .attr("fill", "#4a1486")
+        .attr("stroke", "white")
+        .attr("stroke-width", 1.5);
+
+    // --- National line + dots ---
+    // Draw national line in light purple
+    svg.append("path")
+      .datum(nationalData)
+      .attr("fill", "none")
+      .attr("stroke", "#9e80c2")
+      .attr("stroke-width", 2)
+      .attr("opacity", 0.75)
+      .attr("d", line);
+
+    // Dots
+    svg.selectAll(".dot-national")
+      .data(nationalData)
+      .enter()
+      .append("circle")
+        .attr("class", "dot-national")
+        .attr("cx", function(d) { return x(d.date); })
+        .attr("cy", function(d) { return y(d.index); })
+        .attr("r", 3)
+        .attr("fill", "#9e80c2")
+        .attr("stroke", "white")
+        .attr("stroke-width", 1.5)
+        .attr("opacity", 0.75);
+
+    // Append "Capital Region" label just past the last data point
+    svg.append("text")
+      .attr("transform", "translate(" + x(capitalData[capitalData.length - 1].date) + "," + y(capitalData[capitalData.length - 1].index) + ")")
+      .attr("x", 8)
+      .attr("font-size", 12)
+      .attr("fill", "#4a1486")
+      .text("Capital Region");
+
+    // Append "United States" label just past the last national data point
+    svg.append("text")
+      .attr("transform", "translate(" + x(nationalData[nationalData.length - 1].date) + "," + y(nationalData[nationalData.length - 1].index) + ")")
+      .attr("x", 8)
+      .attr("font-size", 12)
+      .attr("fill", "#9e80c2")
+      .text("United States");
+
+  });
+
+</script>
